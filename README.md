@@ -22,20 +22,8 @@ This repo holds the app's releases and the Termux setup it uses. The app's own c
 ## Screenshots
 
 <p align="center">
-  <img src="docs/screenshots/1-home.jpg" width="160" alt="Home">
-  <img src="docs/screenshots/2-new-project.jpg" width="160" alt="New project">
-  <img src="docs/screenshots/3-chat.jpg" width="160" alt="Chat with the AI">
-  <img src="docs/screenshots/4-add-to-chat.jpg" width="160" alt="Add to chat">
+  <img src="docs/screenshots.jpg" width="100%" alt="PocketBunty screens: Home, New project, Chat, Add to chat, Terminal, Build APK, AI providers, Settings">
 </p>
-<p align="center"><sub>Home · New project · Chat · Add files, skills, MCP</sub></p>
-
-<p align="center">
-  <img src="docs/screenshots/5-terminal.jpg" width="160" alt="Terminal">
-  <img src="docs/screenshots/6-build-apk.jpg" width="160" alt="Build APK">
-  <img src="docs/screenshots/7-ai-settings.jpg" width="160" alt="AI providers">
-  <img src="docs/screenshots/8-settings.jpg" width="160" alt="Settings">
-</p>
-<p align="center"><sub>Terminal · Build APK · AI providers · Settings</sub></p>
 
 ## Install
 1. **Termux** from [GitHub](https://github.com/termux/termux-app/releases/latest) (`…universal.apk`) or
