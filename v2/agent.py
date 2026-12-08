@@ -1782,7 +1782,9 @@ function strictSchema(schema, depth = 0) {
   const values = Array.isArray(schema.enum) ? schema.enum : "const" in schema ? [schema.const] : null;
   if (values) {
     const seen = new Set();
-    const list = values.filter((v) => v !== null && typeof v !== "object" && !seen.has(JSON.stringify(v)) && seen.add(JSON.stringify(v)));
+    // Empty strings are refused as enum values: the model may still send "" (it's in the note).
+    if (values.includes("")) notes.push("may be empty");
+    const list = values.filter((v) => v !== null && v !== "" && typeof v !== "object" && !seen.has(JSON.stringify(v)) && seen.add(JSON.stringify(v)));
     if (list.length) {
       if (list.every((v) => typeof v === "string")) { out.enum = list; out.type = "string"; }
       else notes.push("one of: " + list.map(String).join(", "));
@@ -1844,6 +1846,91 @@ function strictSchema(schema, depth = 0) {
   if (typeof schema.format === "string" && schema.format) notes.push("format: " + schema.format);
   if (notes.length) out.description = ((out.description ? out.description + " " : "") + "(" + notes.join("; ") + ")").slice(0, 1600);
   return out;
+}
+
+// Gemini takes OpenAPI-style schemas: unions are fine, but enum values must be non-empty strings
+// and unknown keys are refused. Clean every node the same way, whatever an MCP server sent.
+const GEMINI_KEYS = new Set(["type", "format", "description", "nullable", "minimum", "maximum", "minItems", "maxItems",
+  "minLength", "maxLength", "pattern", "title", "minProperties", "maxProperties", "propertyOrdering"]);
+
+function geminiSchema(schema, depth = 0) {
+  if (!schema || typeof schema !== "object" || Array.isArray(schema) || depth > 16) return { type: "string" };
+  const out = {};
+  const notes = [];
+  for (const [k, v] of Object.entries(schema)) if (GEMINI_KEYS.has(k) && v !== undefined && v !== null) out[k] = v;
+  if (Array.isArray(out.type)) {
+    const types = out.type.map((t) => String(t).toLowerCase());
+    if (types.includes("null")) out.nullable = true;
+    out.type = types.find((t) => TYPES.has(t));
+  }
+  if (typeof out.type === "string") out.type = out.type.toLowerCase();
+  if (out.type !== undefined && !TYPES.has(out.type)) delete out.type;
+  if (typeof out.description !== "string") delete out.description;
+  const values = Array.isArray(schema.enum) ? schema.enum : "const" in schema ? [schema.const] : null;
+  if (values) {
+    const strings = [...new Set(values.filter((v) => typeof v === "string" && v !== ""))];
+    const others = values.filter((v) => v !== null && typeof v !== "string" && typeof v !== "object");
+    if (values.includes("")) notes.push("may be empty");
+    if (strings.length && (!out.type || out.type === "string")) {
+      out.type = "string";
+      out.enum = strings;
+    } else if (strings.length || others.length) notes.push("one of: " + [...strings, ...others.map(String)].join(", "));
+  }
+  const variants = [schema.anyOf, schema.oneOf].find((v) => Array.isArray(v) && v.length);
+  if (variants) {
+    const kept = variants.filter((v) => v && typeof v === "object" && v.type !== "null");
+    if (kept.length < variants.length) out.nullable = true;
+    if (kept.length === 1) Object.assign(out, geminiSchema(kept[0], depth + 1), out.description ? { description: out.description } : {});
+    else if (kept.length) {
+      const clean = kept.map((v) => geminiSchema(v, depth + 1));
+      const type = clean[0].type;
+      if (["string", "number", "integer", "boolean"].includes(type) && clean.every((v) => v.type === type)) {
+        // Same plain type in every branch (like "" or a URL): one field, which is easier for the model.
+        out.type = type;
+        if (type === "string" && clean.every((v) => v.enum)) out.enum = [...new Set(clean.flatMap((v) => v.enum))];
+        const extra = [...new Set(clean.map((v) => v.description).filter((d) => d && d !== out.description))];
+        if (extra.length) out.description = [out.description, ...extra].filter(Boolean).join(" ").slice(0, 1600);
+      } else out.anyOf = clean;
+    }
+  }
+  let props = schema.properties && typeof schema.properties === "object" && !Array.isArray(schema.properties) ? { ...schema.properties } : null;
+  let required = Array.isArray(schema.required) ? [...schema.required] : [];
+  if (Array.isArray(schema.allOf)) for (const part of schema.allOf) {
+    if (!part || typeof part !== "object") continue;
+    if (part.properties && typeof part.properties === "object") props = { ...(props || {}), ...part.properties };
+    if (Array.isArray(part.required)) required.push(...part.required);
+    if (!out.type && typeof part.type === "string") out.type = part.type.toLowerCase();
+  }
+  if (props && Object.keys(props).length) {
+    out.type = out.type || "object";
+    out.properties = {};
+    for (const [name, prop] of Object.entries(props)) out.properties[name] = geminiSchema(prop, depth + 1);
+    const req = [...new Set(required)].filter((r) => typeof r === "string" && r in out.properties);
+    if (req.length) out.required = req;
+    if (Array.isArray(out.propertyOrdering)) out.propertyOrdering = out.propertyOrdering.filter((n) => n in out.properties);
+  } else delete out.propertyOrdering;
+  if (out.type === "array" || (!out.type && schema.items)) {
+    out.type = "array";
+    const items = Array.isArray(schema.items) ? schema.items[0] : schema.items;
+    out.items = geminiSchema(items && typeof items === "object" ? items : { type: "string" }, depth + 1);
+  }
+  if (out.anyOf) {
+    // A union stands alone: Gemini refuses a type or properties next to anyOf.
+    for (const k of Object.keys(out)) if (!["anyOf", "description", "nullable", "title"].includes(k)) delete out[k];
+  } else if (!out.type) out.type = "string";
+  if (out.type !== "string") { delete out.format; delete out.minLength; delete out.maxLength; delete out.pattern; }
+  else if (out.format && !["enum", "date-time"].includes(out.format)) { notes.push("format: " + out.format); delete out.format; }
+  if (out.type !== "number" && out.type !== "integer") { delete out.minimum; delete out.maximum; }
+  if (out.type !== "array") { delete out.minItems; delete out.maxItems; }
+  if (out.type !== "object") { delete out.minProperties; delete out.maxProperties; }
+  if (notes.length) out.description = ((out.description ? out.description + " " : "") + "(" + notes.join("; ") + ")").slice(0, 1600);
+  return out;
+}
+
+function geminiToolSchema(schema) {
+  const s = geminiSchema(schema || { type: "object" });
+  if (s.type !== "object" || s.anyOf) return { type: "object", properties: { input: { ...s, description: s.description || "Input." } } };
+  return s;
 }
 
 function toolSchema(schema) {
@@ -1941,6 +2028,17 @@ function prepare(model, raw) {
     if (decls.length && claude) {
       req.toolConfig = { ...(req.toolConfig || {}), functionCallingConfig: { ...((req.toolConfig || {}).functionCallingConfig || {}), mode: "VALIDATED" } };
     }
+  } else {
+    const decls = [];
+    for (const t of req.tools || []) for (const d of t.functionDeclarations || []) {
+      const params = d.parameters || d.parametersJsonSchema;
+      const decl = { name: d.name, description: String(d.description || "") };
+      if (params) decl.parameters = geminiToolSchema(params);
+      decls.push(decl);
+    }
+    const others = (req.tools || []).filter((t) => !t.functionDeclarations);
+    if (decls.length || others.length) req.tools = [...(decls.length ? [{ functionDeclarations: decls }] : []), ...others];
+    else delete req.tools;
   }
   if (claude) {
     const gc = req.generationConfig || (req.generationConfig = {});
@@ -2030,7 +2128,7 @@ async function antigravityFetch(getAuth, client, input, init) {
   let body = init && init.body;
   if (body && typeof body !== "string") body = await new Response(body).text();
   const request = prepare(model, body);
-  if (!model.startsWith("gemini")) dropTools(request, (d) => refusedTools.has(d.name));
+  dropTools(request, (d) => refusedTools.has(d.name + "@" + model.startsWith("gemini")));
   const requestId = "agent-" + crypto.randomUUID();
   let refreshed = false;
   for (let attempt = 0; attempt < 8; attempt++) {
@@ -2049,11 +2147,14 @@ async function antigravityFetch(getAuth, client, input, init) {
     }
     if (!res.ok) {
       const text = await res.text().catch(() => "");
-      const bad = res.status === 400 && /tools\.(\d+)\.custom\.input_schema/.exec(text);
+      // A tool the model still refuses (Claude: tools.N.custom.input_schema, Gemini:
+      // tools[0].function_declarations[N]...) is left out and the request sent again.
+      const bad = res.status === 400 && (/tools\.(\d+)\.custom\.input_schema/.exec(text)
+        || /function_declarations\[(\d+)\]/.exec(text));
       const decls = ((request.tools || [])[0] || {}).functionDeclarations || [];
       if (bad && decls[Number(bad[1])]) {
         const name = decls[Number(bad[1])].name;
-        refusedTools.add(name);
+        refusedTools.add(name + "@" + model.startsWith("gemini"));
         console.error("[pocketbunty-antigravity] the model refused the tool " + name + " (schema); continuing without it");
         dropTools(request, (d) => d.name === name);
         continue;

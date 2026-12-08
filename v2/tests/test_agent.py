@@ -141,6 +141,11 @@ class FakeAntigravity(BaseHTTPRequestHandler):
                 msg = json.dumps({"type": "error", "error": {"type": "invalid_request_error",
                                   "message": "tools.%d.custom.input_schema: JSON schema is invalid." % decls.index("glob")}})
                 return self.reply({"error": {"code": 400, "message": msg, "status": "INVALID_ARGUMENT"}}, 400)
+            for t in body["request"].get("tools") or []:
+                for i, d in enumerate(t.get("functionDeclarations") or []):
+                    if any(v == "" for node in schema_nodes(d.get("parameters") or {}) for v in node.get("enum") or []):
+                        msg = "GenerateContentRequest.tools[0].function_declarations[%d]...enum[0]: cannot be empty" % i
+                        return self.reply({"error": {"code": 400, "message": msg, "status": "INVALID_ARGUMENT"}}, 400)
             contents = body["request"]["contents"]
             asked = json.dumps(contents[-1])
             answered = any("functionResponse" in p for c in contents for p in c["parts"])
@@ -159,6 +164,119 @@ class FakeAntigravity(BaseHTTPRequestHandler):
                 self.wfile.flush()
             return
         self.reply({"error": {"message": "unknown " + self.path}}, 404)
+
+
+def plugin_prepare(model, request):
+    """Runs the Antigravity plugin's prepare() (from agent.py's AG_PLUGIN_JS) in Node."""
+    with open(AGENT) as f:
+        tree = ast.parse(f.read())
+    js = next(n.value.value for n in tree.body if isinstance(n, ast.Assign)
+              and getattr(n.targets[0], "id", "") == "AG_PLUGIN_JS")
+    with tempfile.TemporaryDirectory() as d:
+        path = os.path.join(d, "plugin.mjs")
+        with open(path, "w") as f:
+            f.write(js + "\nexport { prepare };\n")
+        code = ("const m = await import(process.argv[1]);"
+                "const r = m.prepare(process.argv[2], process.argv[3]);"
+                "process.stdout.write(JSON.stringify(r));")
+        r = subprocess.run(["node", "--input-type=module", "-e", code, path, model, json.dumps(request)],
+                           capture_output=True, text=True, timeout=60)
+        if r.returncode != 0:
+            raise AssertionError(r.stderr)
+        return json.loads(r.stdout)
+
+
+def schema_nodes(schema):
+    yield schema
+    if isinstance(schema, dict):
+        for v in (schema.get("properties") or {}).values():
+            yield from schema_nodes(v)
+        if isinstance(schema.get("items"), dict):
+            yield from schema_nodes(schema["items"])
+        for v in schema.get("anyOf") or []:
+            yield from schema_nodes(v)
+
+
+@unittest.skipUnless(subprocess.run(["which", "node"], capture_output=True).returncode == 0, "needs node")
+class AntigravitySchemaTest(unittest.TestCase):
+    """Tool schemas from MCP servers, cleaned so Gemini, Claude and GPT behind Antigravity take them."""
+
+    # The shape of a real tool Gemini refused: "...items.any_of[8].properties[formatting]
+    # .properties[link].any_of[0].enum[0]: cannot be empty".
+    MESSY = {
+        "type": "object",
+        "properties": {
+            "operations": {"type": "array", "items": {"anyOf": [
+                {"type": "object", "properties": {"kind": {"type": "string", "enum": ["insert"]}, "text": {"type": "string"}},
+                 "required": ["kind", "text", "missing"]},
+                {"type": "object", "properties": {"formatting": {"type": "object", "properties": {
+                    "link": {"anyOf": [{"type": "string", "enum": [""]}, {"type": "string", "format": "uri"}]},
+                    "size": {"type": "integer", "enum": [10, 12]},
+                    "mode": {"enum": ["", "bold", "bold", None]},
+                    "any": {"type": ["string", "null"]},
+                    "deep": {"$ref": "#/defs/x", "additionalProperties": False, "default": 3, "const": "only"},
+                }}}},
+            ]}},
+            "empty": {"type": "object", "properties": {}},
+            "loose": {},
+        },
+        "required": ["operations", "nope"],
+        "$schema": "http://json-schema.org/draft-07/schema#",
+    }
+
+    def request(self):
+        return {"contents": [{"role": "user", "parts": [{"text": "hi"}]}],
+                "tools": [{"functionDeclarations": [
+                    {"name": "docs_edit", "description": "Edit a doc", "parameters": self.MESSY},
+                    {"name": "no_params", "description": "No input"},
+                    {"name": "scalar", "parameters": {"type": "string"}}]}]}
+
+    def test_gemini_schema_has_only_valid_enums_and_keys(self):
+        req = plugin_prepare("gemini-3-flash", self.request())
+        decls = req["tools"][0]["functionDeclarations"]
+        self.assertEqual([d["name"] for d in decls], ["docs_edit", "no_params", "scalar"])
+        self.assertNotIn("parameters", decls[1])
+        self.assertEqual(decls[2]["parameters"]["type"], "object")
+        allowed = {"type", "format", "description", "nullable", "minimum", "maximum", "minItems", "maxItems", "minLength",
+                   "maxLength", "pattern", "title", "minProperties", "maxProperties", "propertyOrdering", "enum",
+                   "properties", "required", "items", "anyOf"}
+        for d in decls:
+            for node in schema_nodes(d.get("parameters", {})):
+                self.assertLessEqual(set(node), allowed, node)
+                if "enum" in node:
+                    self.assertEqual(node["type"], "string")
+                    self.assertTrue(node["enum"] and all(isinstance(v, str) and v for v in node["enum"]), node)
+                if "anyOf" in node:
+                    self.assertNotIn("type", node)
+                if "required" in node:
+                    self.assertTrue(set(node["required"]) <= set(node["properties"]))
+        params = decls[0]["parameters"]
+        self.assertEqual(params["required"], ["operations"])
+        fmt = params["properties"]["operations"]["items"]["anyOf"][1]["properties"]["formatting"]["properties"]
+        self.assertEqual(fmt["link"]["type"], "string")
+        self.assertNotIn("enum", fmt["link"])
+        self.assertEqual(fmt["mode"]["enum"], ["bold"])
+        self.assertIn("may be empty", fmt["mode"]["description"])
+        self.assertNotIn("enum", fmt["size"])
+        self.assertIn("10, 12", fmt["size"]["description"])
+        self.assertTrue(fmt["any"]["nullable"])
+        self.assertEqual(fmt["deep"]["enum"], ["only"])
+
+    def test_claude_schema_is_strict_and_valid(self):
+        req = plugin_prepare("claude-sonnet-4-6", self.request())
+        for d in req["tools"][0]["functionDeclarations"]:
+            self.assertEqual(d["parameters"]["type"], "object")
+            for node in schema_nodes(d["parameters"]):
+                self.assertNotIn("anyOf", node)
+                self.assertIn("type", node)
+                for v in node.get("enum", []):
+                    self.assertTrue(isinstance(v, str) and v, node)
+            try:
+                import jsonschema
+            except ImportError:
+                continue
+            jsonschema.Draft202012Validator.check_schema(d["parameters"])
+        self.assertEqual(req["toolConfig"]["functionCallingConfig"]["mode"], "VALIDATED")
 
 
 def free_port():
@@ -219,7 +337,8 @@ class AgentTest(unittest.TestCase):
         self.assertEqual(ps.stdout.strip(), "", "an OpenCode server was left running")
 
     def test_static_no_shadowed_modules(self):
-        tree = ast.parse(open(AGENT).read())
+        with open(AGENT) as f:
+            tree = ast.parse(f.read())
         modules = {a.asname or a.name.split(".")[0] for n in ast.walk(tree) if isinstance(n, ast.Import) for a in n.names}
         names = {n.name for n in tree.body if isinstance(n, (ast.FunctionDef, ast.ClassDef))}
         names |= {t.id for n in tree.body if isinstance(n, ast.Assign) for t in n.targets if isinstance(t, ast.Name)}
