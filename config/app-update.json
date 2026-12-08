@@ -1,0 +1,16 @@
+{
+  "latest": {
+    "version_code": 8,
+    "version_name": "2.3",
+    "notes": [
+      "App updates: the app tells you when a new version is out",
+      "Google Antigravity login (experimental): fixed tool errors with Gemini, Claude and GPT",
+      "Optional \"Run in background\" in Settings keeps long tasks running"
+    ],
+    "page": "https://github.com/iamd2epak/pocketbunty/releases/tag/v2.3",
+    "apk": "https://github.com/iamd2epak/pocketbunty/releases/download/v2.3/PocketBunty-2.3.apk"
+  },
+  "min_version_code": 1,
+  "blocked_version_codes": [],
+  "required_message": ""
+}
